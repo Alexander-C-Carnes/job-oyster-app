@@ -148,6 +148,7 @@ class LocalTracker:
         """Every tracked job, in the shape the Notion rows had: page_id is the row's id here."""
         version = self.version()
         if self._cache[0] != version:
+            missing = self._meta("missing", [])      # statuses Notion has no option for: not "waiting to sync"
             with closing(self._db()) as con:
                 found = con.execute("SELECT * FROM tracker WHERE removed = 0 ORDER BY rowid").fetchall()
             self._cache = (version, [{
@@ -157,13 +158,15 @@ class LocalTracker:
                 "resume_files": json.loads(r["resume_files"] or "[]"),
                 "applied_on": _applied_on(r["status"], r["due"], r["applied"]), "status_since": r["status_since"],
                 "ghosted_on": r["ghosted_on"], "ghosted_from": r["ghosted_from"], "reached": r["reached"],
-                "pending": bool(r["dirty_status"] or (r["entry"] and r["job_url"]) or r["resume_upload"])} for r in found])
+                "pending": bool((r["dirty_status"] and r["status"] not in missing) or (r["entry"] and r["job_url"])
+                                or r["resume_upload"])} for r in found])
         return self._cache[1]
 
     def state(self) -> dict:
         """For the UI: is there a Notion copy, when it last answered, what went wrong, how much is queued."""
         return {"notion": self.notion is not None, "synced": self._meta("synced"), "error": self._meta("error", ""),
-                "pending": sum(r["pending"] for r in self.rows()) if self.notion is not None else 0}
+                "pending": sum(r["pending"] for r in self.rows()) if self.notion is not None else 0,
+                "missing": self._meta("missing", []) if self.notion is not None else []}
 
     def known_urls(self) -> dict[str, str]:
         """canonical Job URL -> Status for every tracked job (the pipeline skips jobs already applied to)."""
@@ -307,21 +310,23 @@ class LocalTracker:
 
     # ---- sync with Notion -----------------------------------------------------------
     def sync(self) -> None:
-        """Send the queue, then read Notion's rows. Raises what Notion raises; the queue is kept."""
+        """Send the queue, then read Notion's rows. Raises what Notion raises; the queue is kept. A status Notion's
+        Status property has no option for is not an error: the tracker here has it, Notion's copy keeps the status it
+        had, and state()["missing"] names it."""
         if self.notion is None:
             return
         with self._syncing():
             try:
-                refused = self._push()
+                missing = self._push()
                 self._pull()
-                if refused:      # the rest went through; this status waits in the queue until Notion has its option
-                    raise refused
             except Exception as e:
                 with closing(self._db()) as con, con:
                     self._set_meta(con, error=str(e), tried=time.time())
                 raise
             with closing(self._db()) as con, con:
-                self._set_meta(con, error="", synced=time.time(), tried=time.time())
+                if missing != self._meta("missing", []):
+                    self._bump(con)
+                self._set_meta(con, error="", synced=time.time(), tried=time.time(), missing=missing)
 
     @contextmanager
     def _syncing(self):
@@ -333,9 +338,10 @@ class LocalTracker:
                 fcntl.flock(f, fcntl.LOCK_EX)      # let go when the file closes
             yield
 
-    def _push(self) -> Optional[StatusRefused]:
-        """Send the queue. A status Notion has no option for stays queued and the rest still go: returns that error."""
-        refused = None
+    def _push(self) -> list[str]:
+        """Send the queue. A status Notion has no option for stays queued (so Notion's older status doesn't come back
+        over it, and it goes once the option exists) and the rest still go. Returns those statuses."""
+        refused: set[str] = set()
         with closing(self._db()) as con:
             queued = con.execute("SELECT * FROM tracker WHERE (entry IS NOT NULL AND url_key != '') OR dirty_status = 1 "
                                  "OR resume_upload IS NOT NULL OR removed = 1").fetchall()
@@ -360,11 +366,11 @@ class LocalTracker:
                     # leave the queue alone if something newer was queued while this was being sent
                     con.execute("UPDATE tracker SET entry = NULL WHERE id = ? AND entry = ?", (row["id"], row["entry"]))
                     self._bump(con)
-            if row["dirty_status"] and page_id:
+            if row["dirty_status"] and page_id and row["status"] not in refused:   # one refusal per status is enough
                 try:
                     self.notion.set_status(page_id, row["status"])
-                except StatusRefused as e:
-                    refused = refused or e
+                except StatusRefused:
+                    refused.add(row["status"])
                 else:
                     with closing(self._db()) as con, con:
                         con.execute("UPDATE tracker SET dirty_status = 0 WHERE id = ? AND status = ?", (row["id"], row["status"]))
@@ -378,7 +384,7 @@ class LocalTracker:
                     con.execute("UPDATE tracker SET resume_upload = NULL WHERE id = ? AND resume_upload = ?",
                                 (row["id"], row["resume_upload"]))
                     self._bump(con)
-        return refused
+        return sorted(refused)
 
     def _insert_from_notion(self, con: sqlite3.Connection, r: dict) -> None:
         con.execute("INSERT INTO tracker(id, notion_page_id, page_url, name, company, job_url, url_key, status, fit, notes, "

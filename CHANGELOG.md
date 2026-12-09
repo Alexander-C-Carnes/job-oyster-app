@@ -2,6 +2,11 @@
 
 What changed in the app, newest first. Each release's notes on GitHub list what it added.
 
+## 2026-12-09
+
+### Tracker
+- Sync no longer fails when Notion's Status has no option for a stage such as Ghosted: the job keeps its stage here and its earlier status in Notion
+
 ## 2026-11-18
 
 ### Résumés

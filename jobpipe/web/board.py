@@ -385,8 +385,9 @@ class JobBoard:
             self._refresh()
             t = self.sync.tracker.state()
             tail = {"notion": t["notion"], "syncing": self.sync.syncing, "notion_error": t["error"],
-                    "notion_synced": t["synced"], "pending": t["pending"]}
-            flags = f"{int(tail['notion'])}{int(tail['syncing'])}{int(bool(tail['notion_error']))}{tail['pending']}"
+                    "notion_synced": t["synced"], "pending": t["pending"],
+                    "notion_missing": t["missing"]}
+            flags = f"{int(tail['notion'])}{int(tail['syncing'])}{int(bool(tail['notion_error']))}{tail['pending']}{'.'.join(tail['notion_missing'])}"
             return (b'{"jobs":' + self._json + b"," + json.dumps(tail).encode()[1:],
                     f'"{self._hash}-{flags}"')
 

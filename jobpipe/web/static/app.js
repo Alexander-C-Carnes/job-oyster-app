@@ -390,7 +390,9 @@ async function loadJobs({ refresh = false, wait = false, announce = false } = {}
       applyJobs(data);
     }
     renderSync();
-    if (announce) toast(S.notion ? "Synced with Notion." : "Notion isn't connected, so the tracker is kept on this Mac only.");
+    // A status Notion's Status property has no option for stays here only; nothing for the owner to do about it.
+    const missing = (S.notionMissing || []).map((s) => `"${s}"`).join(", ");
+    if (announce) toast(S.notion ? `Synced with Notion.${missing ? ` Notion has no ${missing} status, so those jobs keep their earlier status there.` : ""}` : "Notion isn't connected, so the tracker is kept on this Mac only.");
     // The server answered from the local tracker and is syncing with Notion behind it: collect the result.
     if (S.syncing && !wait) loadJobs({ wait: true });
   } catch (e) {
@@ -404,7 +406,7 @@ function applyJobs(data) {
   S.loaded = true;
   S.byId = new Map(S.jobs.map((j) => [j.id, j]));
   S.jobs.forEach(indexJob);
-  S.notion = data.notion; S.syncing = data.syncing; S.notionError = data.notion_error; S.notionSynced = data.notion_synced;
+  S.notion = data.notion; S.syncing = data.syncing; S.notionError = data.notion_error; S.notionMissing = data.notion_missing; S.notionSynced = data.notion_synced;
   S.pending = data.pending || 0;
   renderNotionLink();
   renderJobs();

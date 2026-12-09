@@ -153,8 +153,7 @@ class NotionTracker:
         except RuntimeError as e:
             # Notion's API can't add options to a Status property, so a missing one has to be added by hand.
             if "-> 400" in str(e):
-                raise StatusRefused(f'Notion would not set Status to "{status}" ({e}). If its Status property has no '
-                                   f'"{status}" option, add one in Notion, then sync again.') from e
+                raise StatusRefused(f'Notion would not set Status to "{status}" ({e}).') from e
             raise
 
     def trash(self, page_id: str) -> None:
