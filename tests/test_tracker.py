@@ -49,7 +49,7 @@ def test_changes_are_local_first_and_queued_while_notion_is_down(tmp_path, monke
 
     monkeypatch.undo()                                                   # Notion is back: the queue is sent
     t.sync()
-    assert t.state() == {"notion": True, "synced": t.state()["synced"], "error": "", "pending": 0}
+    assert t.state() == {"notion": True, "synced": t.state()["synced"], "error": "", "pending": 0, "missing": []}
     assert status_in_notion(fake, "p1") == "Done" and len(fake.rows) == 2
     sent = next(r for r in t.rows() if r["job_id"] == "j1")
     assert sent["notion_page_id"] and sent["page_url"].startswith("https://notion.so/") and not sent["pending"]
@@ -108,7 +108,7 @@ def test_seed_from_the_old_snapshot_and_working_without_notion(tmp_path):
     assert t.track(entry(url=""), job_id="pasted-1") == "created"        # no URL: kept here, never sent
     t.set_status("p1", "Done")
     t.sync()
-    assert t.state() == {"notion": False, "synced": None, "error": "", "pending": 0}
+    assert t.state() == {"notion": False, "synced": None, "error": "", "pending": 0, "missing": []}
     assert {r["job_id"]: r["status"] for r in t.rows()} == {None: "Done", "j3": "Not started", "pasted-1": "Not started"}
 
 
@@ -158,7 +158,7 @@ def test_not_applying_is_kept_and_a_missing_notion_option_is_explained(tmp_path)
     t.sync()
     assert {r["page_id"]: r["status"] for r in t.rows()}["p1"] == "Not Applying" == status_in_notion(fake, "p1")
 
-    # a Notion database without the option: the error says what to add, and the change stays queued
+    # a Notion database without the option: the status stays here, and nothing is reported as wrong
     def no_option(request):
         if request.method == "PATCH":
             return httpx.Response(400, json={"object": "error", "status": 400, "code": "validation_error",
@@ -167,9 +167,9 @@ def test_not_applying_is_kept_and_a_missing_notion_option_is_explained(tmp_path)
     notion.http = httpx.Client(transport=httpx.MockTransport(no_option))
     t.set_status("p1", "Not started")
     t.set_status("p1", "Not Applying")
-    with pytest.raises(RuntimeError, match=r'add one in Notion'):
-        t.sync()
-    assert next(r for r in t.rows() if r["page_id"] == "p1")["pending"]
+    t.sync()
+    assert next(r for r in t.rows() if r["page_id"] == "p1")["status"] == "Not Applying"
+    assert t.state()["missing"] == ["Not Applying"] and not t.state()["error"]
 
 
 def test_applied_day_is_kept_for_the_dashboard(tmp_path, monkeypatch):
@@ -260,26 +260,36 @@ def test_a_job_left_at_applied_or_interviewing_moves_to_ghosted(tmp_path, monkey
     assert (row("p2")["status"], row("p2")["ghosted_on"], row("p2")["status_since"]) == ("Applied", "", "2026-10-25")
 
 
-def test_a_status_notion_has_no_option_for_waits_without_holding_up_the_rest(tmp_path):
-    from jobpipe.notion import StatusRefused
-    t, fake, notion = make(tmp_path, [notion_row("p1", URL, status="Applied"), notion_row("p2", "https://x.example/jobs/2")])
+def test_a_status_notion_has_no_option_for_stays_here_and_is_not_an_error(tmp_path):
+    t, fake, notion = make(tmp_path, [notion_row("p1", URL, status="Applied"), notion_row("p2", "https://x.example/jobs/2"),
+                                      notion_row("p3", "https://x.example/jobs/3", status="Applied")])
     t.sync()
+
+    tries = []
 
     def no_ghosted(request):
         if request.method == "PATCH" and b"Ghosted" in request.content:
+            tries.append(request.url.path)
             return httpx.Response(400, json={"object": "error", "status": 400, "message": "Invalid status option."})
         return fake(request)
     notion.http = httpx.Client(transport=httpx.MockTransport(no_ghosted))
     t.set_status("p1", "Ghosted")
     t.set_status("p2", "Applied")
+    t.set_status("p3", "Ghosted")
     fake.rows["p2"]["properties"]["Notes"] = {"rich_text": [{"plain_text": "edited in Notion"}]}
-    with pytest.raises(StatusRefused, match='"Ghosted" option'):
-        t.sync()
+    t.sync()
     rows = {r["page_id"]: r for r in t.rows()}
-    assert rows["p1"]["pending"] and status_in_notion(fake, "p1") == "Applied"     # waits for the option
+    assert rows["p1"]["status"] == "Ghosted" and status_in_notion(fake, "p1") == "Applied"   # Notion keeps its own
+    assert not rows["p1"]["pending"] and len(tries) == 1                 # not "waiting to sync"; asked once, not per job
     assert status_in_notion(fake, "p2") == "Applied" and not rows["p2"]["pending"]  # the rest went
     assert rows["p2"]["notes"] == "edited in Notion"                                # and Notion was still read
-    assert '"Ghosted"' in t.state()["error"]
+    assert t.state()["error"] == "" and t.state()["missing"] == ["Ghosted"] and t.state()["pending"] == 0
+    t.sync()                                                             # Notion's older status doesn't come back
+    assert {r["page_id"]: r["status"] for r in t.rows()}["p1"] == "Ghosted"
+    notion.http = httpx.Client(transport=httpx.MockTransport(fake))      # the option was added in Notion: it goes
+    t.sync()
+    assert status_in_notion(fake, "p1") == "Ghosted" and status_in_notion(fake, "p3") == "Ghosted"
+    assert t.state()["missing"] == []
 
 
 def test_a_tracker_from_before_the_status_day_is_backfilled(tmp_path):
